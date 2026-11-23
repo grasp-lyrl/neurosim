@@ -40,6 +40,20 @@ class TestSampleValue:
             assert isinstance(v, float)
             assert 0.1 <= v <= 0.6
 
+    def test_log_range_samples_float_in_bounds(self):
+        rng = np.random.default_rng(5)
+        for _ in range(50):
+            v = _sample_value({"log_range": [1e-5, 1.5e-3]}, rng)
+            assert isinstance(v, float)
+            assert 1e-5 <= v <= 1.5e-3
+
+    def test_log_range_is_uniform_in_log(self):
+        rng = np.random.default_rng(6)
+        v = np.array(
+            [_sample_value({"log_range": [1.0, 100.0]}, rng) for _ in range(4000)]
+        )
+        assert abs(np.mean(v < 10.0) - 0.5) < 0.03
+
     def test_choices_picks_from_list(self):
         rng = np.random.default_rng(1)
         options = [90, 100, 120]
@@ -626,3 +640,50 @@ def test_backend_randomization_leaves_scene_and_sensors_alone():
     assert out["scene"] == "s.glb"
     assert 1.0 <= out["agent_height"] <= 1.5
     assert 70 <= out["sensors"]["cam"]["hfov"] <= 110
+
+
+def _globs_with_a_backend(tmp_path) -> dict:
+    for name in ("lab/a.glb", "lab/b.glb", "house/c.glb"):
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).touch()
+    return {
+        str(tmp_path / "house/*.glb"): 0.5,
+        str(tmp_path / "lab/*.glb"): {
+            "share": 0.5,
+            "visual_backend": {"agent_max_climb": 0.2},
+        },
+    }
+
+
+def test_a_glob_backend_applies_to_its_scenes_only(tmp_path):
+    cfg = DomainRandomizationConfig.from_dict(
+        {
+            "scenes_glob": _globs_with_a_backend(tmp_path),
+            "visual_backend": {"agent_height": {"range": [0.2, 1.0]}},
+        }
+    )
+    base = _minimal_base_settings()
+    base["visual_backend"]["agent_max_climb"] = 2.0
+    rng = np.random.default_rng(0)
+
+    drawn = [cfg.sample(base, rng)["visual_backend"] for _ in range(60)]
+
+    for vb in drawn:
+        expected = 0.2 if "/lab/" in vb["scene"] else 2.0
+        assert vb["agent_max_climb"] == expected, (
+            f"{vb['scene']} got climb {vb['agent_max_climb']}"
+        )
+        assert 0.2 <= vb["agent_height"] <= 1.0, (
+            "the glob backend replaced the common one"
+        )
+    assert {"/lab/" in vb["scene"] for vb in drawn} == {True, False}
+
+
+def test_a_glob_backend_share_weighs_like_a_plain_share(tmp_path):
+    groups = _globs_with_a_backend(tmp_path)
+    plain = {p: e["share"] if isinstance(e, dict) else e for p, e in groups.items()}
+
+    grouped = DomainRandomizationConfig.from_dict({"scenes_glob": groups})
+    flat = DomainRandomizationConfig.from_dict({"scenes_glob": plain})
+
+    assert np.allclose(grouped.scene_p, flat.scene_p)

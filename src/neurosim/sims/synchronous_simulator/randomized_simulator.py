@@ -35,6 +35,7 @@ def _sample_value(spec: Any, rng: np.random.Generator) -> Any:
 
     *spec* is one of:
     - ``{"range": [lo, hi]}`` -> ``rng.uniform(lo, hi)``
+    - ``{"log_range": [lo, hi]}`` -> uniform in log, for scale parameters spanning decades
     - ``{"choices": [a, b, ...]}`` -> ``rng.choice(...)``
     - a list -> each entry resolved in turn, for vector parameters like the
       voltmeter's ``k1..k6``
@@ -46,6 +47,9 @@ def _sample_value(spec: Any, rng: np.random.Generator) -> Any:
         if "range" in spec:
             lo, hi = spec["range"]
             return float(rng.uniform(lo, hi))
+        if "log_range" in spec:
+            lo, hi = spec["log_range"]
+            return float(np.exp(rng.uniform(np.log(lo), np.log(hi))))
         if "choices" in spec:
             options = list(spec["choices"])
             idx = int(rng.integers(0, len(options)))
@@ -64,7 +68,10 @@ def _apply_randomization_layer(
     sampled; plain dicts recurse; everything else is a fixed override.
     """
     for key, spec in overrides.items():
-        if isinstance(spec, dict) and "range" not in spec and "choices" not in spec:
+        if (
+            isinstance(spec, dict)
+            and not {"range", "log_range", "choices"} & spec.keys()
+        ):
             if key not in target:
                 target[key] = {}
             if isinstance(target[key], dict):
@@ -113,7 +120,9 @@ class DomainRandomizationConfig:
     a whole scene dataset can be referenced without enumerating paths. Because the
     expansion lives here, **every** consumer of a randomization dict — the online
     loader, the offline recorder, and direct ``RandomizedSimulator`` use — gets it.
-    It may also be a ``{pattern: share}`` mapping.
+    It may also be a ``{pattern: share}`` mapping, where a share may instead be
+    ``{share, visual_backend}``: that glob's scenes apply its ``visual_backend`` after
+    the common one (``scene_backends``).
     """
 
     scenes: list[dict[str, str]] = field(default_factory=list)
@@ -122,6 +131,7 @@ class DomainRandomizationConfig:
     visual_backend: dict[str, Any] = field(default_factory=dict)
     resample_every: int = 1
     trajectory: dict[str, Any] = field(default_factory=dict)
+    scene_backends: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DomainRandomizationConfig":
@@ -130,15 +140,23 @@ class DomainRandomizationConfig:
         globs = data.get("scenes_glob") or {}
         if isinstance(globs, str):
             globs = {globs: None}
-        for pattern, share in globs.items():
+        groups = {
+            pattern: entry if isinstance(entry, dict) else {"share": entry}
+            for pattern, entry in globs.items()
+        }
+        scene_backends = {}
+        for pattern, group in groups.items():
             matched = sorted(glob.glob(pattern))
             if not matched:
                 logger.warning("scenes_glob %r matched no files", pattern)
                 continue
+            share = group.get("share")
             scenes += [{"name": Path(p).stem.split(".")[0], "path": p} for p in matched]
             weights += [1.0 if share is None else share / len(matched)] * len(matched)
+            if "visual_backend" in group:
+                scene_backends.update(dict.fromkeys(matched, group["visual_backend"]))
             logger.info("scenes_glob %r -> %d scene(s)", pattern, len(matched))
-        weighted = any(share is not None for share in globs.values())
+        weighted = any(group.get("share") is not None for group in groups.values())
         # Two keys writing the same sensor param would silently last-writer-win
         sensors = dict(data.get("sensors", {}))
         owner: dict[tuple[str, str], str] = {}
@@ -159,6 +177,7 @@ class DomainRandomizationConfig:
             visual_backend=dict(data.get("visual_backend", {})),
             resample_every=max(1, int(data.get("resample_every", 1))),
             trajectory=dict(data.get("trajectory", {})),
+            scene_backends=scene_backends,
         )
 
     def sample(
@@ -186,9 +205,12 @@ class DomainRandomizationConfig:
                 if self.scene_p is None
                 else rng.choice(len(self.scenes), p=self.scene_p)
             )
-            settings.setdefault("visual_backend", {})["scene"] = self.scenes[int(idx)][
-                "path"
-            ]
+            scene = self.scenes[int(idx)]["path"]
+            settings.setdefault("visual_backend", {})["scene"] = scene
+            if scene in self.scene_backends:
+                _apply_randomization_layer(
+                    settings["visual_backend"], self.scene_backends[scene], rng
+                )
 
         if self.sensors:
             vb_sensors = settings.setdefault("visual_backend", {}).setdefault(
