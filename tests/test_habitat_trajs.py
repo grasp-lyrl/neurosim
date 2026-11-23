@@ -10,6 +10,7 @@ from neurosim.core.trajectory.habitat_trajs import (
     RateLimitedYaw,
     rate_limited_profile,
     build_minsnap,
+    calculate_smooth_yaw,
     rate_limit_yaw,
     split_indices,
 )
@@ -281,3 +282,58 @@ def test_the_profile_settles_on_a_steady_target():
     )
     assert abs(angle[-1] - 1.0) < 1e-3
     assert abs(rate[-1]) < 1e-3
+
+
+# --------------------------------------------------------------------------- #
+# Heading
+# --------------------------------------------------------------------------- #
+def camera_look_in_habitat(yaw: float) -> np.ndarray:
+    """Where the Habitat camera looks for a dynamics-frame yaw, through the simulator's own transform."""
+    import quaternion
+
+    from neurosim.core.coord_trans import CoordinateTransform
+
+    q = np.array([0.0, 0.0, np.sin(yaw / 2), np.cos(yaw / 2)])
+    _, q_habitat = CoordinateTransform("rotorpy_to_hm3d").transform(np.zeros(3), q)
+    return quaternion.rotate_vectors(q_habitat, np.array([0.0, 0.0, -1.0]))
+
+
+@pytest.mark.parametrize("angle", np.radians([0, 37, 90, 145, 180, -60, -90, -135]))
+@pytest.mark.parametrize("climb", [0.0, 0.4, -0.4])
+def test_smooth_yaw_points_the_camera_along_the_path(angle, climb):
+    from neurosim.core.coord_trans import CoordinateTransform
+
+    step = np.array([np.cos(angle), climb, np.sin(angle)])
+    habitat_path = np.arange(6)[:, None] * step
+    path = CoordinateTransform("rotorpy_to_hm3d").inverse_transform_batch(habitat_path)
+
+    look = camera_look_in_habitat(calculate_smooth_yaw(path, lookahead_dist=2.0)[0])
+
+    along = look[[0, 2]] @ step[[0, 2]] / np.linalg.norm(step[[0, 2]])
+    assert along > 0.999, (
+        f"camera looks {np.degrees(np.arccos(along)):.0f} deg off the path"
+    )
+
+
+def test_a_target_replaces_the_trajectorys_own_yaw():
+    limited = RateLimitedYaw(
+        SpinningTrajectory(rate=6.0),
+        yaw_rate_max=1.0,
+        target=lambda times: np.full(len(times), 1.0),
+    )
+
+    yaw = np.array([limited.update(float(t))["yaw"] for t in np.arange(0, 10.0, 0.02)])
+
+    assert yaw[0] == pytest.approx(1.0) and np.abs(yaw - 1.0).max() < 1e-9, (
+        "followed the spin, not the target"
+    )
+
+
+def test_build_minsnap_survives_points_closer_than_rotorpy_keeps():
+    path = straight_path(9, length=8.0)
+    path = np.insert(path, 4, path[4] + [0.05, 0.0, 0.0], axis=0)
+
+    traj = build_minsnap(path, np.zeros(len(path)), v_avg=1.0)
+
+    assert np.allclose(traj.update(0.0)["x"], path[0])
+    assert np.allclose(traj.update(float(traj.t_keyframes[-1]))["x"], path[-1])

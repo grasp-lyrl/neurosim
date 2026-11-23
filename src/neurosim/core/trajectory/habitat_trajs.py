@@ -25,6 +25,9 @@ YAW_RATE_MAX = 2 * np.pi
 YAW_RATE_MARGIN = 0.5
 # Fraction of a chunk's arc length that a hover split may wander from the even spacing.
 SPLIT_JITTER = 0.5
+# rotorpy's MinSnap drops waypoints this close but keeps their segment times and yaw, then
+# indexes past the end, so points handed to it must be spaced wider.
+MINSNAP_GAP = 0.1
 
 
 def rate_limit_yaw(yaw_angles: np.ndarray, segment_times: np.ndarray) -> np.ndarray:
@@ -189,15 +192,16 @@ def densify_path(points: np.ndarray, max_dist: float = 2.0) -> np.ndarray:
     return np.array(new_points)
 
 
+def heading_of(direction: np.ndarray) -> np.ndarray:
+    """Yaw that points the camera along a dynamics-frame direction; it looks along (-sin yaw, cos yaw, 0)."""
+    return np.arctan2(-direction[..., 0], direction[..., 1])
+
+
 def calculate_smooth_yaw(points: np.ndarray, lookahead_dist: float = 1.0) -> np.ndarray:
-    """Calculate smooth yaw angles using a lookahead point.
+    """Unwrapped yaw per point that looks at the path ``lookahead_dist`` ahead.
 
     Args:
-        points: Array of shape (N, 3) containing path points
-        lookahead_dist: Distance to look ahead for calculating yaw
-
-    Returns:
-        Array of shape (N,) containing yaw angles in radians
+        points: (N, 3) path in the dynamics frame, z up.
     """
     n_pts = len(points)
     yaw_angles = np.zeros(n_pts)
@@ -215,15 +219,10 @@ def calculate_smooth_yaw(points: np.ndarray, lookahead_dist: float = 1.0) -> np.
                 break
 
         direction = target_p - current_p
-        if np.linalg.norm(direction) < 1e-3:
-            # If we are at the end or stuck, use the previous yaw
-            if i > 0:
-                yaw_angles[i] = yaw_angles[i - 1]
-            else:
-                yaw_angles[i] = 0.0
+        if np.linalg.norm(direction[:2]) < 1e-3:
+            yaw_angles[i] = yaw_angles[i - 1] if i > 0 else 0.0
         else:
-            # Habitat convention: yaw=0 is +Z, so atan2(x, z)
-            yaw_angles[i] = np.arctan2(-direction[0], direction[2])
+            yaw_angles[i] = heading_of(direction)
 
     return np.unwrap(yaw_angles)
 
@@ -399,7 +398,8 @@ class RateLimitedYaw:
     between keyframes.
 
     Making it bounded instead: the solver's yaw becomes the target of
-    :func:`rate_limited_profile`, and position passes through untouched.
+    :func:`rate_limited_profile`, and position passes through untouched. ``target`` maps
+    the time grid to another heading to follow instead.
     """
 
     def __init__(
@@ -409,6 +409,7 @@ class RateLimitedYaw:
         yaw_accel_max: float | None = None,
         gain: float = 2.0,
         dt: float = 0.01,
+        target=None,
     ):
         self.traj = traj
         self.yaw_rate_max = float(yaw_rate_max)
@@ -422,10 +423,14 @@ class RateLimitedYaw:
         duration = float(traj.t_keyframes[-1])
         count = max(2, int(np.ceil(duration / dt)) + 1)
         self.times = np.linspace(0.0, duration, count)
-        target = np.array([float(traj.update(float(t))["yaw"]) for t in self.times])
+        heading = (
+            np.array([float(traj.update(float(t))["yaw"]) for t in self.times])
+            if target is None
+            else target(self.times)
+        )
 
         self.yaw, self.rate, self.accel = rate_limited_profile(
-            target,
+            heading,
             step=float(self.times[1] - self.times[0]),
             rate_max=self.yaw_rate_max,
             accel_max=4.0 * self.yaw_rate_max
@@ -472,11 +477,27 @@ def split_indices(path: np.ndarray, chunks: int, rng: np.random.Generator) -> li
     return bounds
 
 
+def spaced_indices(points: np.ndarray, gap: float = MINSNAP_GAP) -> list[int]:
+    """Indices of ``points`` with consecutive ones more than ``gap`` apart, keeping both ends."""
+    keep = [0]
+    for i in range(1, len(points) - 1):
+        if (
+            min(
+                np.linalg.norm(points[i] - points[keep[-1]]),
+                np.linalg.norm(points[i] - points[-1]),
+            )
+            > gap
+        ):
+            keep.append(i)
+    return [*keep, len(points) - 1]
+
+
 def build_minsnap(points: np.ndarray, yaw_angles: np.ndarray, v_avg: float) -> MinSnap:
     """One min-snap segment over ``points``, starting and ending at rest."""
+    keep = spaced_indices(points)
     return MinSnap(
-        points=points,
-        yaw_angles=yaw_angles,
+        points=points[keep],
+        yaw_angles=np.asarray(yaw_angles)[keep],
         yaw_rate_max=YAW_RATE_MAX,
         poly_degree=7,
         yaw_poly_degree=7,
@@ -544,32 +565,43 @@ def generate_interesting_traj(
             target_length, v_avg * (episode_duration - hovers * hover_s)
         )
 
-    # rotorpy's min-snap QP does not always solve: it returns None and the constructor
-    # then walks off it. Which waypoints get sampled decides whether that happens, so a
-    # different draw is the fix -- measured on hm3d 00167, 2 of 21 seeds fail and their
-    # neighbours are fine. Raising here would take a producer down with it.
+    return first_built(
+        lambda draw: _build_trajectory(
+            pathfinder,
+            seed=draw,
+            target_length=target_length,
+            min_waypoint_distance=min_waypoint_distance,
+            max_waypoints=max_waypoints,
+            v_avg=v_avg,
+            start=start,
+            max_tries_per_waypoint=max_tries_per_waypoint,
+            coord_transform=coord_transform,
+            episode_duration=episode_duration,
+            hovers=hovers,
+            hover_s=hover_s,
+            max_height=max_height,
+            yaw_rate_max=yaw_rate_max,
+        ),
+        seed,
+        max_attempts,
+    )
+
+
+def first_built(build, seed: int, max_attempts: int):
+    """``build(draw)`` for the first of ``max_attempts`` draws from ``seed`` that succeeds.
+
+    rotorpy's min-snap QP does not always solve: it returns None and the constructor then
+    walks off it. Which waypoints get sampled decides whether that happens, so a different
+    draw is the fix. Raising here would take a producer down with it.
+    """
     for attempt in range(max_attempts):
+        draw = seed + attempt * 7919
         try:
-            return _build_trajectory(
-                pathfinder,
-                seed=seed + attempt * 7919,
-                target_length=target_length,
-                min_waypoint_distance=min_waypoint_distance,
-                max_waypoints=max_waypoints,
-                v_avg=v_avg,
-                start=start,
-                max_tries_per_waypoint=max_tries_per_waypoint,
-                coord_transform=coord_transform,
-                episode_duration=episode_duration,
-                hovers=hovers,
-                hover_s=hover_s,
-                max_height=max_height,
-                yaw_rate_max=yaw_rate_max,
-            )
+            return build(draw)
         except Exception as exc:  # noqa: BLE001 - any solver failure is a reason to redraw
             logger.warning(
                 "trajectory seed %d failed to build (%s: %s); redrawing",
-                seed + attempt * 7919,
+                draw,
                 type(exc).__name__,
                 exc,
             )
