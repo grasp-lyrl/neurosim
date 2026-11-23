@@ -85,6 +85,20 @@ def create_trajectory(model: TrajectoryType | str, **kwargs) -> TrajectoryProtoc
             max_height=kwargs.get("max_height", None),
             yaw_rate_max=float(kwargs.get("yaw_rate_max", np.pi / 2)),
         )
+    elif model == TrajectoryType.OBSTACLE_ORBIT:
+        from .obstacle_orbit import generate_obstacle_orbit
+
+        traj = generate_obstacle_orbit(
+            pathfinder=kwargs["pathfinder"],
+            seed=kwargs["seed"],
+            coord_transform=kwargs["coord_transform"],
+            episode_duration=kwargs["episode_duration"],
+            height=tuple(kwargs["height"]),
+            speed_max=float(kwargs["speed_max"]),
+            accel_max=float(kwargs["accel_max"]),
+            yaw_rate_max=float(kwargs["yaw_rate_max"]),
+            hover_s=float(kwargs["hover_s"]),
+        )
     else:
         raise ValueError(f"Unsupported trajectory type: {model}")
 
