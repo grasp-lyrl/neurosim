@@ -77,10 +77,17 @@ def uncompiled_state_dict(model) -> dict:
     return {k.replace("_orig_mod.", ""): v for k, v in model.state_dict().items()}
 
 
+def save_atomically(obj, path) -> None:
+    """torch.save through a temporary file, so a kill mid-write never leaves a truncated `path`."""
+    partial = f"{path}.partial"
+    torch.save(obj, partial)
+    os.replace(partial, path)
+
+
 def save_checkpoint(path, epoch, results, model, optimizer, scheduler) -> None:
     """Write the resumable checkpoint, and the bare weights beside it."""
     state = uncompiled_state_dict(model)
-    torch.save(
+    save_atomically(
         {
             "epoch": epoch,
             "results": results,
@@ -91,4 +98,4 @@ def save_checkpoint(path, epoch, results, model, optimizer, scheduler) -> None:
         path,
     )
     path = Path(path)
-    torch.save(state, path.with_stem(f"{path.stem}_weights"))
+    save_atomically(state, path.with_stem(f"{path.stem}_weights"))
