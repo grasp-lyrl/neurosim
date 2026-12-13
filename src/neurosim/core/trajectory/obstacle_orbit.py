@@ -4,7 +4,7 @@ obstacle or along the way."""
 import math
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d
 
 from neurosim.core.trajectory.habitat_trajs import (
     RateLimitedYaw,
@@ -201,7 +201,9 @@ def build_obstacle_orbit(
         + [np.full(len(points) - 1, k) for k, (points, _, _) in enumerate(legs) if k]
     )
     knots = np.arange(0, len(path) + 40, 40)
-    path[:, 1] = gaussian_filter1d(path[:, 1], 5.0, mode="nearest") + gaussian_filter1d(
+    # Smoothed after a running max, so the flight is up before a step instead of cutting its edge.
+    floor = maximum_filter1d(path[:, 1], 21, mode="nearest")
+    path[:, 1] = gaussian_filter1d(floor, 5.0, mode="nearest") + gaussian_filter1d(
         np.interp(np.arange(len(path)), knots, rng.uniform(*height, len(knots))),
         10.0,
         mode="nearest",
