@@ -4,10 +4,12 @@ import torch
 
 
 def build_optimizer(model, lr: float) -> torch.optim.Optimizer:
-    """AdamW at `lr`, 10x for DAv2's head and the age table."""
+    """AdamW at `lr`, 10x for DAv2's head, the age table and the memory, which start untrained."""
 
     def lr_scale(name: str) -> float:
-        retargets = "depth_head" in name or "multi_hash_encoder.table" in name
+        retargets = (
+            "depth_head" in name or "multi_hash_encoder.table" in name or name.startswith("memory.")
+        )
         return 10.0 if retargets else 1.0
 
     def decays(name: str, param) -> bool:
@@ -59,13 +61,14 @@ def build_scheduler(optimizer, epochs: int, warmup_epochs: int, cooldown_epochs:
 
 
 def build_finetune_optimizer(model, lr: float) -> torch.optim.Optimizer:
-    """AdamW at one `lr` for every parameter: a trained model has nothing to retarget."""
-    decay, no_decay = [], []
+    """AdamW at one `lr` for every trained parameter, 10x for a memory a warm start adds untrained."""
+    grouped: dict[tuple[float, bool], list] = {}
     for name, param in model.named_parameters():
+        scale = 10.0 if name.startswith("memory.") else 1.0
         keeps_decay = param.ndim > 1 and "patch_embed.proj" not in name
-        (decay if keeps_decay else no_decay).append(param)
+        grouped.setdefault((scale, keeps_decay), []).append(param)
     groups = [
-        {"params": decay, "weight_decay": 0.01},
-        {"params": no_decay, "weight_decay": 0.0},
+        {"params": params, "lr": scale * lr, "weight_decay": 0.01 if wd else 0.0}
+        for (scale, wd), params in grouped.items()
     ]
     return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.999))
