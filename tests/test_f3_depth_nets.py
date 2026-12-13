@@ -895,3 +895,18 @@ def test_a_3d_hash_checkpoint_is_still_rejected_by_a_3d_model(f3_config, tmp_pat
 
     with pytest.raises(AssertionError, match="no weights for"):
         model.load_eventff_weights(path)
+
+
+def test_warm_start_takes_an_epoch_checkpoint_of_bare_weights(f3_config, tmp_path):
+    source = EventFFDepthAnythingV2(
+        f3_config, {"size": DAV2_SIZE, "encoder": "vits", "head": "exp"}
+    )
+    torch.save(source.state_dict(), tmp_path / "checkpoint_7.pth")
+
+    target = EventFFDepthAnythingV2(
+        f3_config, {"size": DAV2_SIZE, "encoder": "vits", "head": "exp"}
+    )
+    warm_start(target, tmp_path / "checkpoint_7.pth")
+
+    for k, v in source.state_dict().items():
+        assert torch.equal(target.state_dict()[k], v), k

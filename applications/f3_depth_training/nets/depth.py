@@ -58,8 +58,9 @@ def load_depth_weights(
 def warm_start(model: "EventFFDepthAnythingV2", checkpoint: str | Path) -> bool:
     """Load another run's weights; the emit conv is reset across the relative/metric boundary."""
     # best/last carry optimizer and scheduler state too; mmap skips what is dropped.
+    # checkpoint_<epoch>.pth holds the bare weights.
     state = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
-    load_depth_weights(model, state["model"])
+    load_depth_weights(model, state.get("model", state))
     # f3-era checkpoints have no config beside them, and predate metric heads.
     config = Path(checkpoint).parent / "depth_config.yml"
     metric = (
