@@ -1,0 +1,151 @@
+# Recurrent, from scratch, for the Computar lens on silky: RecurrentEventFFDepthAnythingV2 (a ConvGRU memory on each
+# of F3's encoder scales) trained by train_depth_rec.py with truncated backprop along each producer's lane, from the
+# pretrained F3 conv stack and DAv2 weights only, on v5's data (the Computar lens beside 55-64 deg pinholes, k2 for
+# f/8-f/16, obstacle_orbit with slow legs, the lab variants). The schedule is the 600-epoch base run's.
+# Validation plays the Computar twin and M3ED as lanes with the memory carried.
+
+# Which validation drives the metrics and checkpoint selection.
+validation:
+  source: [twin, m3ed] # the first drives track_best; m3ed stays a logged sanity check
+  track_best: [SSIMAELoss, d1, abs_rel]
+
+# Training options
+lr: 5.0e-6 # Peak learning rate (DAv2's head, the age table and the memory at 10x)
+warmup_epochs: 20 # Linear ramp up to lr; 0 disables
+cooldown_epochs: 200 # Cosine anneal to lr/1000 over the final epochs; 0 disables
+clip_grad: 0 # Gradient clipping (0 = disabled)
+epochs: 600 # Number of epochs, each `--batches-per-epoch` ticks of every lane
+log_interval: 5 # Save checkpoint interval in epochs
+val_interval: 20 # Validation interval in epochs: a lane pass over the twin and M3ED takes 10-20 minutes
+tbptt: 4 # Ticks per optimizer step; the memory is detached between steps, not reset
+
+# Event options
+polarity: [False, False] # [use_polarity_ctx, use_polarity_pred]
+
+# Loss options
+loss: ssimae # Loss function: 'ssimae', 'silog', 'siloggrad'
+scales: 4 # Number of scales for gradient matching loss
+alpha: 0.5 # Weight for gradient matching loss, the MiDaS value
+min_disparity: 0.05 # Minimum disparity for max depth 20.0 m
+max_disparity: 1000.0 # Maximum disparity for min depth 0.001 m
+
+# DepthAnythingV2 config
+dav2_config:
+  size: 308 # Input size for DAv2
+  encoder: vitb # Encoder type: 'vits', 'vitb', 'vitl'
+  head: exp # 'relu' emits disparity, 'exp' a log disparity that cannot overflow
+  ckpt: applications/f3_depth_training/models/depth_anything_v2_vitb.pth # Path to DAv2 checkpoint
+
+# EventFF (F3) config - the feature backbone; --init loads the trained weights over both
+eventff:
+  config: applications/f3_depth_training/configs/f3_640x480x50_small_temporal.yml
+  ckpt: applications/f3_depth_training/models/640x480x20_patchff_ds1_small_v1_uncompiled.pth # Path to EventFF weights
+
+# Online data pipeline settings.
+# `online_data` is the same block OnlineDataLoader.from_config(...) reads everywhere
+# (roles + scenes/DR + loader knobs); `trainer_gpu`/`color_sensor`/`sim_time`/
+# `event_time_window_us` are training-only siblings.
+data:
+  trainer_gpu: 1 # trainer GPU (producers run on online_data.gpu_ids)
+  min_events_per_sample: 500 # a lane's rows are scored once it has seen this many events since its restart
+  max_events_per_sample: 800000 # thin a sample to this many events; 0 disables
+  min_valid_depth_frac: 0.70 # fraction of the depth frame that must be valid to train on it
+
+  # Real Vicon flights replayed through the twin, at four calibrated sensor states, scored against the sim's depth
+  twin:
+    flights:
+      - data/twin_val_computar/02-25-00_f0
+      - data/twin_val_computar/02-25-00_f1
+      - data/twin_val_computar/02-25-00_f2
+      - data/twin_val_computar/02-25-00_f3
+      - data/twin_val_computar/02-25-00_f4
+      - data/twin_val_computar/02-34-07_f0
+      - data/twin_val_computar/02-38-32_f0
+      - data/twin_val_computar/02-44-01_f0
+      - data/twin_val_computar/02-44-01_f1
+      - data/twin_val_computar/03-00-28_f0
+      - data/twin_val_computar/03-07-55_f0
+    states: [k1_0p9, k1_1p3, k1_2p0, loose384, k1_3p9] # linear light: hover fit, overall fit, rotation fit, 384/221 estimate (1.6), 3x overall
+    stride: 4 # every 4th depth frame (they are 100 ms apart): 1161 frames per state
+    min_events: 500
+    batch: 8
+    num_workers: 4
+
+  # Validation recordings cut into lanes: `burn_in` unscored ticks, then `chunk` ticks whose frames are scored
+  lanes:
+    chunk: 200 # 10 s
+    burn_in: 60 # 3 s
+    lanes_per_batch: 24
+    num_workers: 4
+
+  # Recorded M3ED flights scored against LiDAR
+  m3ed:
+    stride: 4 # every Nth LiDAR frame; 561 per sequence at 10 Hz, and adjacent ones agree
+    min_coverage: 0.01 # skip a frame under this fraction of valid LiDAR pixels
+    batch: 8
+    num_workers: 4 # h5 reads and cropping run ahead of the GPU
+    sequences:
+      - data/m3ed/falcon_indoor_flight_1
+      - data/m3ed/falcon_indoor_flight_2
+      - data/m3ed/falcon_indoor_flight_3
+
+  online_data:
+    base_settings: configs/depth-training-voltmeter-50ms-settings.yaml # sensors, dynamics, controller, trajectory
+    num_producers: 8 # 8 simulators ...
+    gpu_ids: [0] # ... all on gpu0
+    base_seed: 0
+    bus_maxsize: 128 # backpressure bound: 16 samples queued per producer in lane mode
+    batcher: lane # row i of every batch is producer i's next tick, so its memory carries across batches
+    roles:
+      anchor: [depth_camera_1] # depth tick defines the sample boundary
+      stream: [event_camera_1] # events accumulate within each depth window
+    randomization:
+      resample_every: 1 # reload scene+sensors every N episodes; trajectory every episode
+      scenes_glob:
+        # Each share is split over its glob's files, so the 30 lab scenes get 35% of episodes between them; the
+        # other three keep v3's 0.55 : 0.20 : 0.25.
+        data/hm3d/*/*.basis.glb: 0.36
+        data/scenesmith-uastc/Room/*.glb: 0.13
+        data/scenesmith-uastc/House/*.glb: 0.16
+        data/lab/vicon_lab_variants/scenes/*.glb:
+          share: 0.35
+          # Objects stay holes in the lab's navmesh, so obstacle_orbit finds and circles them; houses keep 2.0,
+          # without which some SceneSmith rooms have no navmesh at all.
+          visual_backend: {agent_max_climb: 0.2}
+      visual_backend:
+        agent_height: {range: [0.2, 1.0]} # the camera rides this far above the flown point
+      sensors:
+        # DVS-Voltmeter has no contrast threshold; k1..k6 are the calibrated
+        # process parameters
+        event_camera_1:
+          leak_scale: {range: [0.1, 0.333]} # k4, k5 / 10 to / 3: a 55-60% ON background with the exact sampler
+          k:
+            - {log_range: [0.75, 4.3]} # k1 in linear light: real 0.9 hover, 1.3 overall, 2.0-3.05 rotation; log
+            # k2, spanning both camera presets, divided by up to 4: light x g is k2 / g in k1 ln((L1+k2)/(L0+k2)), and the
+            # Computar at f/8-f/16 passes 1-4x the light of the old lens's f/16
+            - {log_range: [4.25, 23.0]}
+            - 1.0e-4 # k3
+            # k4..k6 log-uniform from the real camera's quiet (3e-8, ~0, 3e-5: ~0.003 ev/px/s at rest in linear light,
+            # the live biases' 0.002-0.006)
+            # to v3's worst: at rest leak*(1e6 k4 + 1.46e8 k5) + 1e6 k6^2 ev/px/s, median ~0.1, up to ~2.5
+            - {log_range: [3.0e-8, 3.0e-7]} # k4 thermal leak, ON only
+            - {log_range: [1.0e-11, 5.0e-9]} # k5 photocurrent leak, ON only
+            - {log_range: [3.0e-5, 1.5e-3]} # k6 noise floor
+        # One shared draw per episode, so both frusta match: either the pinhole cameras
+        # the model trained on, or the Computar lens with a little randomization.
+        "event_camera_1,depth_camera_1":
+          choices:
+            - hfov: {range: [55, 64]}
+              position: [0.0, {range: [-0.1, 0.1]}, 0.0]
+            - hfov: {range: [56.35, 62.35]} # 2 atan(320 / fx) = 59.35
+              position: [0.0, {range: [-0.1, 0.1]}, 0.0]
+              principal_point: [{range: [309.17, 329.17]}, {range: [229.50, 249.50]}]
+              distortion: [-0.09793, 0.2195, 0.0007137, 0.0005303, 0.0]
+              distortion_scale: {range: [0.9, 1.1]}
+      trajectory:
+        model: obstacle_orbit
+        height: [0.0, 0.7] # the flown point's band above the navmesh
+        speed_max: {range: [1.5, 3.5]} # m/s; each run cruises at its own speed up to this
+        accel_max: {range: [2.0, 5.0]} # m/s^2, along and across the path
+        yaw_rate_max: {range: [0.4, 1.0]} # rad/s
+        hover_s: {range: [0.5, 3.0]}
