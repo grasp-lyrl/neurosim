@@ -14,11 +14,14 @@ from torch.utils.data import DataLoader, Dataset
 from ..nets import predict_full_frame_recurrent
 from ..utils import mean_scores
 from .m3ed import M3EDDepth
+from .twin import TwinDepth
+
+TICK_MS = 50
 
 
 class Lane(NamedTuple):
-    recording: tuple  # what the source's window() takes before the end: (sequence,)
-    group: str  # the scores average under this name, e.g. "m3ed"
+    recording: tuple  # what the source's window() takes before the end: (flight, state) or (sequence,)
+    group: str  # the scores average under this name: a twin state, or "m3ed"
     ends: np.ndarray  # [T] each tick's window end, ms
     scored: dict[int, int]  # tick -> the depth frame scored at it
 
@@ -39,6 +42,18 @@ def cut_lanes(
     return lanes
 
 
+def twin_lanes(source: TwinDepth, chunk: int, burn_in: int) -> list[Lane]:
+    """Every flight of every state on a 50 ms tick grid, scoring the frames the twin loader keeps."""
+    frames: dict[tuple, dict[int, int]] = {}
+    for f, state, frame, end in source.index:
+        frames.setdefault((f, state), {})[end] = frame
+    lanes = []
+    for (f, state), at in frames.items():
+        ends = np.arange(TICK_MS, source.span_ms(f, state) + 1, TICK_MS)
+        lanes += cut_lanes((f, state), state, ends, at, chunk, burn_in)
+    return lanes
+
+
 def m3ed_lanes(source: M3EDDepth, chunk: int, burn_in: int) -> list[Lane]:
     """Ticks on every LiDAR frame and halfway between, ~50 ms apart, scoring the frames M3ED keeps."""
     frames: dict[int, dict[int, int]] = {}
@@ -56,7 +71,7 @@ def m3ed_lanes(source: M3EDDepth, chunk: int, burn_in: int) -> list[Lane]:
 class LaneTicks(Dataset):
     """Lanes played side by side in fixed groups; item (group, tick) is that tick of every lane in it."""
 
-    def __init__(self, source: M3EDDepth, lanes: list[Lane], lanes_per_batch: int):
+    def __init__(self, source: TwinDepth | M3EDDepth, lanes: list[Lane], lanes_per_batch: int):
         self.source = source
         self.groups = [lanes[i : i + lanes_per_batch] for i in range(0, len(lanes), lanes_per_batch)]
         self.items = [
