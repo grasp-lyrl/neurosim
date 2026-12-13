@@ -104,8 +104,10 @@ class F3(nn.Module):
         # stream being fed, not the model.
         self.bilinear_splat = False
 
+        self.dims = dims
+        self.strides = [math.prod(dsstrides[: i + 1]) for i in range(len(dsstrides))]
         self.latent_channels = dims[-1]
-        self.latent_stride = math.prod(dsstrides)
+        self.latent_stride = self.strides[-1]
         in_channels = hash_encoder.levels * hash_encoder.feature_size
         self.downsample_layers = nn.ModuleList(
             [
