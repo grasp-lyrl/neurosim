@@ -467,6 +467,11 @@ class OnlineDataLoader:
                 if self._all_producers_dead():
                     logger.error("all producer processes died; stopping iteration")
                     return
+                # A producer killed mid-put can leave the shared bus locked for the rest, and the
+                # run then waits forever (v5, 2026-11-25), so any death ends it for a relaunch.
+                dead = [i for i, p in enumerate(self._procs) if not p.is_alive()]
+                if dead:
+                    raise RuntimeError(f"producer(s) {dead} died")
                 if (
                     self._stall_warn_s
                     and not stall_warned

@@ -471,3 +471,21 @@ def test_shuffled_batcher_is_the_default():
     loader = OnlineDataLoader(_schema(), batch_size=2, producers=_specs(3), start=False)
 
     assert isinstance(loader.batcher, ShuffledBatcher)
+
+
+def test_shuffled_mode_stops_when_one_of_several_producers_dies():
+    loader = OnlineDataLoader(
+        _schema(), batch_size=1, base_settings=None, start=False, get_timeout=0.0
+    )
+    loader._procs = [_AliveProc(), _DeadProc()]
+
+    def fake_get(timeout=None):
+        raise queue.Empty
+
+    loader.bus.get = fake_get
+    try:
+        with pytest.raises(RuntimeError, match=r"producer\(s\) \[1\] died"):
+            next(iter(loader))
+    finally:
+        loader._procs = []
+        loader.close()
