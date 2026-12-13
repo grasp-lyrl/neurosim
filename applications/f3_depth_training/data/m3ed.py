@@ -103,14 +103,28 @@ class M3EDDepth(Dataset):
     def __len__(self) -> int:
         return len(self.index)
 
-    def __getitem__(self, i: int) -> DepthFrame:
-        s, frame, end_ms = self.index[i]
-        gt, data = self._handles(s)
-        x0, y0, w, h = self.x0, self.y0, self.width, self.height
-
-        depth = gt[DEPTH][frame, y0 : y0 + h, x0 : x0 + w]
+    def depth(self, s: int, frame: int) -> Tensor:
+        gt, _ = self._handles(s)
+        depth = gt[DEPTH][frame, self.y0 : self.y0 + self.height, self.x0 : self.x0 + self.width]
         depth[~np.isfinite(depth)] = 0.0  # a beam that found nothing reads +inf
+        return torch.from_numpy(depth)
 
+    def frame_ends_ms(self, s: int) -> np.ndarray:
+        """Every LiDAR frame's time in ms, the window ends the scored frames are drawn from."""
+        root = self.roots[s]
+        with h5py.File(root / f"{root.name}_depth_gt.h5", "r") as gt:
+            return gt["ts"][:] // 1000
+
+    def span_ms(self, s: int) -> int:
+        """The last millisecond a window of this sequence can end at."""
+        root = self.roots[s]
+        with h5py.File(root / f"{root.name}_data.h5", "r") as data:
+            return len(data[f"{EVENTS}/ms_map_idx"]) - 1
+
+    def window(self, s: int, end_ms: int) -> Tensor:
+        """The cropped events in the window ending at `end_ms`, normalized [N, 4]."""
+        _, data = self._handles(s)
+        x0, y0, w, h = self.x0, self.y0, self.width, self.height
         ms_index = data[f"{EVENTS}/ms_map_idx"]
         i0 = int(ms_index[end_ms - self.window_ms])
         i1 = int(ms_index[end_ms])
@@ -126,8 +140,11 @@ class M3EDDepth(Dataset):
             self.window_ms * 1000
         )
         window[:, 3] = events["p"][i0:i1][inside]
+        return torch.from_numpy(window)
 
-        return DepthFrame(torch.from_numpy(window), torch.from_numpy(depth))
+    def __getitem__(self, i: int) -> DepthFrame:
+        s, frame, end_ms = self.index[i]
+        return DepthFrame(self.window(s, end_ms), self.depth(s, frame))
 
 
 def collate_frames(frames: list[DepthFrame]) -> tuple[Tensor, Tensor, Tensor]:
