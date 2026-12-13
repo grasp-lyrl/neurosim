@@ -1,4 +1,5 @@
 from .m3ed import M3EDDepth, build_m3ed_loader, collate_frames, evaluate_m3ed
+from .sequences import Lane, build_lane_loader, evaluate_lanes, m3ed_lanes
 from .online import (
     build_online_loader,
     cap_events,
@@ -8,7 +9,11 @@ from .online import (
 )
 
 __all__ = [
+    "Lane",
     "M3EDDepth",
+    "build_lane_loader",
+    "evaluate_lanes",
+    "m3ed_lanes",
     "build_m3ed_loader",
     "build_online_loader",
     "cap_events",
