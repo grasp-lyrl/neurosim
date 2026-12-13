@@ -24,6 +24,7 @@ import magnum as mn
 import numpy as np
 import yaml
 
+from neurosim.core.coord_trans import CoordinateTransform
 from neurosim.core.trajectory.habitat_trajs import (
     calculate_smooth_yaw,
     generate_interesting_traj,
@@ -32,6 +33,7 @@ from neurosim.core.trajectory.habitat_trajs import (
 )
 
 logger = logging.getLogger(__name__)
+TO_DYNAMICS = CoordinateTransform("rotorpy_to_hm3d").inverse_transform_batch
 
 PROBE_DIRS = (
     mn.Vector3(1, 0, 0),
@@ -170,7 +172,7 @@ def longest_run(mask: np.ndarray, dt: float) -> float:
 
 def yaw_rate_demand(path: np.ndarray, v_avg: float) -> np.ndarray:
     """Yaw rate each waypoint transition demands; above YAW_RATE_MAX the yaw QP fails."""
-    yaw = calculate_smooth_yaw(path, lookahead_dist=2.0)
+    yaw = calculate_smooth_yaw(TO_DYNAMICS(path), lookahead_dist=2.0)
     seg = np.linalg.norm(np.diff(path, axis=0), axis=1)
     return np.abs(np.diff(yaw)) / (seg / v_avg)
 
