@@ -153,12 +153,29 @@ def train_epoch(
 
 
 def make_validator(args, logger, model, mode, dataloader, data_cfg, frame):
-    """Resolve `validation.source` once into the callable the training loop calls."""
-    source = getattr(args, "validation", {}).get("source", "simulator")
+    """Resolve `validation.source`, one name or a list, into the callable the training loop calls.
 
+    The first source's metrics keep their bare names and drive `track_best`; later sources are logged
+    under `<source>/<metric>`.
+    """
+    sources = getattr(args, "validation", {}).get("source", "simulator")
+    sources = [sources] if isinstance(sources, str) else list(sources)
+    runners = [(name, make_source(name, args, logger, model, mode, dataloader, data_cfg, frame)) for name in sources]
+
+    def run(epoch):
+        merged = {}
+        for i, (name, runner) in enumerate(runners):
+            results = runner(epoch)
+            merged.update(results if i == 0 else {f"{name}/{k}": v for k, v in results.items()})
+        return merged
+
+    return run
+
+
+def make_source(source, args, logger, model, mode, dataloader, data_cfg, frame):
     if source == "m3ed":
         loader = build_m3ed_loader(data_cfg.get("m3ed", {}), *frame)
-        assert loader is not None, "validation.source is m3ed but data.m3ed is empty"
+        assert loader is not None, "validation.source has m3ed but data.m3ed is empty"
 
         def run(epoch):
             results = evaluate_m3ed(
@@ -183,7 +200,7 @@ def make_validator(args, logger, model, mode, dataloader, data_cfg, frame):
             )
 
     else:
-        raise ValueError(f"validation.source is {source!r}, not 'simulator' or 'm3ed'")
+        raise ValueError(f"validation.source has {source!r}, not 'simulator' or 'm3ed'")
 
     return run
 
