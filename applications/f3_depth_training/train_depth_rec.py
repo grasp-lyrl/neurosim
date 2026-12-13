@@ -20,11 +20,13 @@ from tqdm import tqdm
 
 from .data import (
     M3EDDepth,
+    TwinDepth,
     build_lane_loader,
     build_online_loader,
     evaluate_lanes,
     m3ed_lanes,
     process_batch,
+    twin_lanes,
     usable_samples,
 )
 from .nets import RecurrentEventFFDepthAnythingV2, batch_cropper, load_depth_weights
@@ -128,6 +130,19 @@ def make_validator(args, logger, model, mode, data_cfg, frame):
     chunk, burn_in = int(lanes_cfg["chunk"]), int(lanes_cfg["burn_in"])
     sources = list(args.validation["source"])
     loaders = {}
+    if "twin" in sources:
+        cfg = data_cfg["twin"]
+        twin = TwinDepth(
+            cfg["flights"],
+            list(cfg["states"]),
+            width,
+            height,
+            window_ms,
+            int(cfg.get("stride", 1)),
+            int(cfg.get("min_events", 500)),
+            float(cfg.get("min_valid", 0.3)),
+        )
+        loaders["twin"] = build_lane_loader(twin, twin_lanes(twin, chunk, burn_in), lanes_cfg)
     if "m3ed" in sources:
         cfg = data_cfg["m3ed"]
         m3ed = M3EDDepth(
@@ -144,9 +159,18 @@ def make_validator(args, logger, model, mode, data_cfg, frame):
         model.eval()
         merged = {}
         for i, name in enumerate(sources):
-            results = evaluate_lanes(model, loaders[name], args.device, mode, height, width)[name]
-            logger.info("Validation (M3ED): Epoch: %d", epoch)
-            log_dict(logger, results)
+            groups = evaluate_lanes(model, loaders[name], args.device, mode, height, width)
+            if name == "twin":
+                states = list(groups)
+                results = {k: sum(groups[s][k] for s in states) / len(states) for k in groups[states[0]]}
+                for s in states:
+                    logger.info("Validation (twin, %s): Epoch: %d", s, epoch)
+                    log_dict(logger, groups[s])
+                    results |= {f"twin_{s}/{k}": v for k, v in groups[s].items()}
+            else:
+                results = groups[name]
+                logger.info("Validation (M3ED): Epoch: %d", epoch)
+                log_dict(logger, results)
             merged.update(results if i == 0 else {f"{name}/{k}": v for k, v in results.items()})
         return merged
 
