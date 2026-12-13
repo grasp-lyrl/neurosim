@@ -19,7 +19,9 @@ SMOOTH_S = 0.2
 CLEARANCE = (0.2, 1.5)
 SWEEP = (math.pi / 3, 2.0 * math.pi)
 LOOK_AT_P = 0.6
-STOP_P = 0.25
+STOP_P = 0.8
+SLOW = (0.1, 0.5)
+SLOW_P = 0.2
 
 
 class SampledFlight:
@@ -140,7 +142,11 @@ def plan(pathfinder, rng, floor, flight_s: float, speed_max: float) -> list:
             continue
         for points in (approach, shape):
             if len(points) > 2:
-                cruise = rng.uniform(0.3, speed_max)
+                cruise = (
+                    rng.uniform(*SLOW)
+                    if rng.random() < SLOW_P
+                    else rng.uniform(SLOW[1], speed_max)
+                )
                 legs.append(
                     (points, centre if rng.random() < LOOK_AT_P else None, cruise)
                 )
