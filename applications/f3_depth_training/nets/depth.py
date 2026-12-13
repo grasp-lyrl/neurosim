@@ -13,7 +13,7 @@ from torch import Tensor
 from .dav2 import MODEL_CONFIGS, DepthAnythingV2, MetricDepthAnythingV2, reset_emit
 from .f3 import ENCODER_PREFIX, HEAD_PREFIXES, F3, load_f3_weights
 from .hash_encoder import TemporalHashEncoder
-from .memory import LatentMemory
+from .memory import ConvGRU
 
 logger = logging.getLogger(__name__)
 
@@ -181,62 +181,63 @@ class EventFFDepthAnythingV2(nn.Module):
 
 
 class RecurrentEventFFDepthAnythingV2(EventFFDepthAnythingV2):
-    """The same model with a ConvGRU carried on F3's stride-16 latent.
+    """The same model with a ConvGRU on every scale F3's encoder hands its decoder.
 
-    The memory sits at the narrowest point, between `contract` and `expand`, so the state
-    is 10x smaller than the raw field and F3's conv stack can run without a graph when the
-    backbone is frozen. Parameter names outside `memory.` are unchanged, so a
-    non-recurrent checkpoint warm-starts it:
-    `load_depth_weights(model, state, fresh=("memory.",))`.
-
-    The decoder's skips and the final hash-field fusion still come from the current tick,
-    so only the coarse latent is remembered; fine detail is re-derived every tick.
+    F3 contracts the hash field to strides 4, 8 and 16 and expands back with the first two as
+    skips; the memory sits on all three, so the decoder reads remembered features at each of
+    its scales and only the full-resolution hash field it fuses last is this tick's alone.
+    Parameter names outside `memory.` are unchanged, so a non-recurrent checkpoint warm-starts
+    it: `load_depth_weights(model, state, fresh=("memory.",))`.
     """
 
     def __init__(self, eventff_config: str, dav2_config: dict, retrain: bool = False):
         super().__init__(eventff_config, dav2_config, retrain)
-        self.memory = LatentMemory(self.eventff.latent_channels)
+        self.memory = nn.ModuleList(ConvGRU(c) for c in self.eventff.dims)
 
-    def initial_state(self, batch_size: int, device, dtype=torch.float32) -> Tensor:
-        """Empty memory on the latent grid."""
+    def initial_state(self, batch_size: int, device) -> tuple[Tensor, ...]:
+        """Zero memory at every scale, fine to coarse; the first tick must mark every row fresh."""
         f3 = self.eventff
-        stride = f3.latent_stride
-        return torch.zeros(
-            batch_size,
-            f3.latent_channels,
-            f3.w // stride,
-            f3.h // stride,
-            device=device,
-            dtype=dtype,
+        return tuple(
+            torch.zeros(batch_size, c, f3.w // s, f3.h // s, device=device)
+            for c, s in zip(f3.dims, f3.strides)
         )
 
     def remember(
-        self, events: Tensor, counts: Tensor, state: Tensor
-    ) -> tuple[Tensor, Tensor]:
-        """One tick: events [N, 4] and memory -> feature field [B, C, H, W], new memory."""
+        self, events: Tensor, counts: Tensor, state: tuple[Tensor, ...], fresh: Tensor
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+        """One tick: events [N, 4] and memory -> feature field [B, C, H, W], the new memory."""
+        field, state = self.write_memory(events, counts, state, fresh)
+        return self.read_memory(field, state), state
+
+    def write_memory(
+        self, events: Tensor, counts: Tensor, state: tuple[Tensor, ...], fresh: Tensor
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
+        """Events [N, 4] into the memory: this tick's hash field [B, L*F, W, H], the new memory."""
         field = self.eventff.feature_field(events[:, :3], counts)
         latent, skips = self.eventff.contract(field)
-        state = self.memory(latent, state)
-        return self.eventff.expand(state, skips, field).permute(0, 1, 3, 2), state
+        state = tuple(
+            cell(x, h, fresh)
+            for cell, x, h in zip(self.memory, [*skips[1:], latent], state)
+        )
+        return field, state
+
+    def read_memory(self, field: Tensor, state: tuple[Tensor, ...]) -> Tensor:
+        """The memory expanded back over this tick's hash field -> feature field [B, C, H, W]."""
+        out = self.eventff.expand(state[-1], [field, *state[:-1]], field)
+        return out.permute(0, 1, 3, 2)
 
     def forward(
-        self, events: Tensor, counts: Tensor, cparams: Tensor, state: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """One training step: disparity [B, h, w], the cropped field, and the new memory."""
-        field, state = self.remember(events, counts, state)
+        self,
+        events: Tensor,
+        counts: Tensor,
+        cparams: Tensor,
+        state: tuple[Tensor, ...],
+        fresh: Tensor,
+    ) -> tuple[Tensor, Tensor, tuple[Tensor, ...]]:
+        """One training tick: disparity [B, h, w], the cropped field, and the new memory."""
+        field, state = self.remember(events, counts, state, fresh)
         field = batch_cropper(field, cparams)
         return self.decode(field, (self.size, self.size)), field, state
-
-    @torch.no_grad()
-    def infer_image(
-        self, events: Tensor, counts: Tensor, cparams: Tensor, state: Tensor
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Whole-frame path with memory: aspect preserved, no square crop, one sample."""
-        h, w = int(cparams[2] - cparams[0]), int(cparams[3] - cparams[1])
-        field, state = self.remember(events, counts, state)
-        field = field[0, :, cparams[0] : cparams[2], cparams[1] : cparams[3]]
-        pred = self.decode(field.unsqueeze(0), get_resize_shapes(h, w, self.size, 14))
-        return pred[0], field, state
 
 
 def predict_full_frame(model, ff_events, event_counts, height, width):

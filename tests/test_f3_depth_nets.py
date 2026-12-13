@@ -8,15 +8,16 @@ import pytest
 import torch
 import yaml
 
+from torch.utils.checkpoint import checkpoint
+
 from applications.f3_depth_training.nets import (
+    ConvGRU,
     EventFFDepthAnythingV2,
-    LatentMemory,
     RecurrentEventFFDepthAnythingV2,
     batch_cropper,
     get_resize_shapes,
     load_depth_weights,
     load_f3_weights,
-    reset_state,
     warm_start,
 )
 from applications.f3_depth_training.utils import (
@@ -263,75 +264,93 @@ def test_the_application_no_longer_depends_on_f3():
     assert not offenders, f"still reaching into f3: {offenders}"
 
 
-# ── LatentMemory (ConvGRU on the stride-16 latent) ───────────────────────────
-PASSTHROUGH = torch.sigmoid(torch.tensor(6.0))  # the update gate's zero-init bias
-
+# ── ConvGRU (the memory on one encoder scale) ────────────────────────────────
 MEMORY_CHANNELS = 8
+FRESH = torch.tensor([True, True])
+CARRIED = torch.tensor([False, False])
+CROPS = torch.tensor([[0, 0, H, H], [0, W - H, H, W]])
 
 
-def latent(batch=2, channels=MEMORY_CHANNELS, w=4, h=3, seed=0):
+def features(batch=2, channels=MEMORY_CHANNELS, w=4, h=3, seed=0):
     generator = torch.Generator().manual_seed(seed)
     return torch.randn(batch, channels, w, h, generator=generator)
 
 
-def test_the_first_tick_passes_the_latent_through():
-    memory = LatentMemory(MEMORY_CHANNELS)
-    x = latent()
-    held = memory(x, torch.zeros_like(x))
-    assert torch.allclose(held, PASSTHROUGH * x, atol=1e-6), (
-        "an untrained memory must start as the non-recurrent model, up to sigmoid(6)"
+def test_a_fresh_lane_emits_this_tick_unchanged():
+    memory = ConvGRU(MEMORY_CHANNELS)
+    x = features()
+    assert torch.allclose(memory(x, features(seed=5), FRESH), x, atol=1e-6), (
+        "a restarted lane must start as the non-recurrent model, whatever state it carried"
     )
 
 
 def test_the_carried_state_changes_the_output():
-    memory = LatentMemory(MEMORY_CHANNELS)
-    x = latent()
-    empty = memory(x, torch.zeros_like(x))
-    carried = memory(x, latent(seed=7))
-    assert not torch.allclose(empty, carried), "the state did not reach the output"
+    memory = ConvGRU(MEMORY_CHANNELS)
+    x = features()
+    assert not torch.allclose(memory(x, features(seed=7), CARRIED), x), (
+        "the state did not reach the output"
+    )
 
 
-def test_both_the_gate_and_the_candidate_train_on_the_first_step():
-    memory = LatentMemory(MEMORY_CHANNELS)
-    x = latent()
-    memory(x, torch.zeros_like(x)).square().mean().backward()
+def test_a_restart_touches_only_its_own_rows():
+    memory = ConvGRU(MEMORY_CHANNELS)
+    x = features()
+    out = memory(x, features(seed=7), torch.tensor([True, False]))
+    assert torch.allclose(out[0], x[0], atol=1e-6)
+    assert not torch.allclose(out[1], x[1])
+
+
+def test_the_gate_and_the_candidate_both_train_once_memory_is_carried():
+    memory = ConvGRU(MEMORY_CHANNELS)
+    memory(features(), features(seed=7), CARRIED).square().mean().backward()
     assert memory.gates.weight.grad.abs().sum() > 0
     assert memory.candidate.weight.grad.abs().sum() > 0
 
 
 def test_a_later_tick_backpropagates_into_an_earlier_one():
-    memory = LatentMemory(MEMORY_CHANNELS)
-    first = latent()
-    first.requires_grad_(True)
-    state = memory(first, torch.zeros_like(first))
-    memory(latent(seed=2), state).square().mean().backward()
+    memory = ConvGRU(MEMORY_CHANNELS)
+    first = features().requires_grad_(True)
+    state = memory(first, torch.zeros_like(first), FRESH)
+    memory(features(seed=2), state, CARRIED).square().mean().backward()
     assert first.grad.abs().sum() > 0, "memory carried no gradient across ticks"
 
 
 def test_detaching_the_state_truncates_the_gradient():
-    memory = LatentMemory(MEMORY_CHANNELS)
-    first = latent()
-    first.requires_grad_(True)
-    state = memory(first, torch.zeros_like(first))
-    memory(latent(seed=2), state.detach()).square().mean().backward()
+    memory = ConvGRU(MEMORY_CHANNELS)
+    first = features().requires_grad_(True)
+    state = memory(first, torch.zeros_like(first), FRESH)
+    memory(features(seed=2), state.detach(), CARRIED).square().mean().backward()
     assert first.grad is None
 
 
-def test_reset_zeroes_only_the_rows_that_restart():
-    state = latent()
-    reset = reset_state(state, torch.tensor([True, False]))
-    assert torch.count_nonzero(reset[0]) == 0
-    assert torch.equal(reset[1], state[1])
+def test_a_restart_cuts_the_gradient_to_the_old_state():
+    memory = ConvGRU(MEMORY_CHANNELS)
+    first = features().requires_grad_(True)
+    state = memory(first, torch.zeros_like(first), FRESH)
+    memory(features(seed=2), state, FRESH).square().mean().backward()
+    assert first.grad.abs().sum() == 0, "an episode start leaked gradient into the last one"
 
 
-def test_the_state_survives_autocast_in_float32():
-    memory = LatentMemory(MEMORY_CHANNELS)
-    x, state = latent(), latent(seed=3)
+def test_the_state_stays_float32_under_autocast():
+    memory = ConvGRU(MEMORY_CHANNELS)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        held = memory(x, state)
+        held = memory(features(), features(seed=3), CARRIED)
     assert held.dtype is torch.float32, (
         "a state carried over thousands of ticks must not be held at bf16 precision"
     )
+
+
+def test_the_state_stays_within_one_unit_of_what_it_has_seen():
+    memory = ConvGRU(MEMORY_CHANNELS)
+    for param in memory.parameters():
+        torch.nn.init.normal_(param, std=0.5)  # an arbitrary trained cell, not the init
+    state, fresh, seen = torch.zeros(2, MEMORY_CHANNELS, 4, 3), FRESH, 0.0
+    with torch.no_grad():
+        for tick in range(500):
+            x = 3 * features(seed=tick)
+            seen = max(seen, x.abs().max().item())
+            state, fresh = memory(x, state, fresh), CARRIED
+            assert state.abs().max() <= seen + 1 + 1e-5, f"the state ran away at tick {tick}"
 
 
 # ── RecurrentEventFFDepthAnythingV2 ──────────────────────────────────────────
@@ -345,20 +364,29 @@ def test_contract_then_expand_still_equals_encode(model, events):
     )
 
 
-def test_a_step_returns_disparity_the_field_and_the_next_state(recurrent, events):
-    ff_events, counts = events
-    cparams = torch.tensor([[0, 0, H, H], [0, W - H, H, W]])
-    state = recurrent.initial_state(2, device="cpu")
-    pred, field, state = recurrent(ff_events, counts, cparams, state)
+def run_tick(recurrent, state, fresh, seed=0):
+    ff_events, counts = make_events([80, 120], seed)
+    return recurrent(ff_events, counts, CROPS, state, fresh)
+
+
+def non_recurrent_twin(recurrent):
+    plain = EventFFDepthAnythingV2(
+        recurrent.eventff_config, {"size": DAV2_SIZE, "encoder": "vits"}
+    )
+    load_depth_weights(
+        plain, {k: v for k, v in recurrent.state_dict().items() if "memory." not in k}
+    )
+    return plain
+
+
+def test_a_step_returns_disparity_the_field_and_a_state_per_scale(recurrent):
+    pred, field, state = run_tick(recurrent, recurrent.initial_state(2, "cpu"), FRESH)
     f3 = recurrent.eventff
     assert pred.shape == (2, H, H)
     assert field.shape == (2, CHANNELS, H, H)
-    assert state.shape == (
-        2,
-        f3.latent_channels,
-        W // f3.latent_stride,
-        H // f3.latent_stride,
-    )
+    assert [s.shape for s in state] == [
+        (2, c, W // s, H // s) for c, s in zip(f3.dims, f3.strides)
+    ]
 
 
 def test_a_non_recurrent_checkpoint_warm_starts_it(recurrent, f3_config):
@@ -370,48 +398,64 @@ def test_a_non_recurrent_checkpoint_warm_starts_it(recurrent, f3_config):
     load_depth_weights(recurrent, state, fresh=("memory.",))
 
 
-def test_the_first_tick_predicts_what_the_non_recurrent_model_would(recurrent, events):
-    plain = EventFFDepthAnythingV2(
-        recurrent.eventff_config, {"size": DAV2_SIZE, "encoder": "vits"}
-    )
-    load_depth_weights(
-        plain, {k: v for k, v in recurrent.state_dict().items() if "memory." not in k}
-    )
+def test_a_fresh_tick_predicts_what_the_non_recurrent_model_would(recurrent, events):
+    plain = non_recurrent_twin(recurrent)
     ff_events, counts = events
-    cparams = torch.tensor([[0, 0, H, H], [0, W - H, H, W]])
     with torch.no_grad():
-        want = plain(ff_events, counts, cparams)[0]
-        got = recurrent(ff_events, counts, cparams, recurrent.initial_state(2, "cpu"))[
-            0
-        ]
+        want = plain(ff_events, counts, CROPS)[0]
+        got = recurrent(ff_events, counts, CROPS, recurrent.initial_state(2, "cpu"), FRESH)[0]
     error = (got - want).abs().max() / want.abs().max()
-    assert error < 5e-3, f"warm start is not near the non-recurrent model: {error:.5f}"
+    assert error < 1e-4, f"a fresh lane is not the non-recurrent model: {error:.2e}"
 
 
-def test_the_carried_state_changes_a_later_prediction(recurrent, events):
-    ff_events, counts = events
-    cparams = torch.tensor([[0, 0, H, H], [0, W - H, H, W]])
+def test_the_carried_state_changes_a_later_prediction(recurrent):
     with torch.no_grad():
         empty = recurrent.initial_state(2, device="cpu")
-        _, _, carried = recurrent(ff_events, counts, cparams, empty)
-        fresh_pred = recurrent(ff_events, counts, cparams, empty)[0]
-        carried_pred = recurrent(ff_events, counts, cparams, carried)[0]
+        _, _, carried = run_tick(recurrent, empty, FRESH, seed=1)
+        fresh_pred = run_tick(recurrent, empty, FRESH)[0]
+        carried_pred = run_tick(recurrent, carried, CARRIED)[0]
     assert not torch.allclose(fresh_pred, carried_pred), "the memory changed nothing"
 
 
-def test_gradients_reach_the_memory_through_a_frozen_backbone(recurrent, events):
-    ff_events, counts = events
-    cparams = torch.tensor([[0, 0, H, H], [0, W - H, H, W]])
-    recurrent.zero_grad(set_to_none=True)
-    state = recurrent.initial_state(2, device="cpu")
-    loss = 0.0
-    for _ in range(2):
-        pred, _, state = recurrent(ff_events, counts, cparams, state)
-        loss = loss + pred.square().mean()
-    loss.backward()
+def unroll(model, ticks, checkpointed):
+    """Summed squared disparity over `ticks` consecutive ticks, optionally checkpointed per tick."""
+    state, fresh, loss = model.initial_state(2, "cpu"), FRESH, 0.0
+    for tick in range(ticks):
+        ff_events, counts = make_events([80, 120], seed=tick)
+        args = (ff_events, counts, CROPS, state, fresh)
+        pred, _, state = checkpoint(model, *args, use_reentrant=False) if checkpointed else model(*args)
+        loss, fresh = loss + pred.square().mean(), CARRIED
+    return loss
 
-    assert all(p.grad is None for p in recurrent.eventff.parameters())
-    assert all(p.grad.abs().sum() > 0 for p in recurrent.memory.parameters())
+
+@pytest.fixture
+def retrained(f3_config):
+    torch.manual_seed(0)
+    return RecurrentEventFFDepthAnythingV2(
+        f3_config, {"size": DAV2_SIZE, "encoder": "vits"}, retrain=True
+    )
+
+
+def test_gradients_reach_the_memory_and_the_retrained_backbone(retrained):
+    unroll(retrained, 3, checkpointed=False).backward()
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in retrained.memory.parameters()), (
+        "a memory parameter took no gradient through time"
+    )
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in retrained.eventff.parameters())
+
+
+def test_checkpointing_a_tick_changes_neither_the_loss_nor_the_gradients(retrained):
+    plain_loss = unroll(retrained, 3, checkpointed=False)
+    plain_loss.backward()
+    want = {n: p.grad.clone() for n, p in retrained.named_parameters() if p.grad is not None}
+    retrained.zero_grad(set_to_none=True)
+    ckpt_loss = unroll(retrained, 3, checkpointed=True)
+    ckpt_loss.backward()
+    assert torch.allclose(ckpt_loss, plain_loss)
+    for name, grad in want.items():
+        assert torch.allclose(dict(retrained.named_parameters())[name].grad, grad, rtol=1e-4, atol=1e-7), (
+            f"checkpointing changed the gradient of {name}"
+        )
 
 
 def test_load_f3_weights_takes_a_bare_state_dict_with_the_head(model, tmp_path):

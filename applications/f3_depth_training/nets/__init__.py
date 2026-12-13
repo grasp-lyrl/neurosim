@@ -8,12 +8,12 @@ from .depth import (
     warm_start,
 )
 from .f3 import F3, build_hash_encoder, load_f3_weights
-from .memory import LatentMemory, reset_state
+from .memory import ConvGRU
 
 __all__ = [
     "F3",
+    "ConvGRU",
     "EventFFDepthAnythingV2",
-    "LatentMemory",
     "RecurrentEventFFDepthAnythingV2",
     "batch_cropper",
     "build_hash_encoder",
@@ -21,6 +21,5 @@ __all__ = [
     "load_depth_weights",
     "load_f3_weights",
     "predict_full_frame",
-    "reset_state",
     "warm_start",
 ]
