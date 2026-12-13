@@ -227,8 +227,8 @@ class LaneBatcher(Batcher):
     each is enough; no episode-affinity router is needed. Rows are ordered by worker id,
     which is stable for the life of the loader.
 
-    Lanes are unbounded, but the bus is not: a lagging producer stalls every batch, the
-    bus fills, and its peers block. Total samples in flight stay at ``bus_maxsize``.
+    The loader feeds it from one bounded queue per producer, one sample of each per batch,
+    so a fast producer blocks on its own queue instead of running ahead.
     """
 
     def __init__(self, schema: SampleSchema, batch_size: int):

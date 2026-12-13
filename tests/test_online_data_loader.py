@@ -473,6 +473,82 @@ def test_shuffled_batcher_is_the_default():
     assert isinstance(loader.batcher, ShuffledBatcher)
 
 
+def _lane_loader(procs, **kwargs):
+    loader = OnlineDataLoader(
+        _schema(),
+        batch_size=2,
+        producers=[object(), object()],
+        batcher="lane",
+        start=False,
+        get_timeout=0.0,
+        **kwargs,
+    )
+    loader._procs = procs
+    return loader
+
+
+def _lane_feed(worker_id, steps):
+    """A producer's own queue holding `steps`, then empty."""
+    pending = iter(steps)
+
+    def get(timeout=None):
+        step = next(pending, None)
+        if step is None:
+            raise queue.Empty
+        sample = _sample(step)
+        sample.meta.worker_id = worker_id
+        return sample
+
+    return get
+
+
+def test_lane_mode_gives_each_producer_its_own_share_of_the_bound():
+    loader = _lane_loader([], bus_maxsize=32)
+    try:
+        assert [bus.maxsize for bus in loader._lane_buses] == [16, 16]
+    finally:
+        loader.close()
+
+
+def test_lane_mode_takes_one_sample_from_each_producer_per_batch():
+    loader = _lane_loader([_AliveProc(), _AliveProc()])
+    loader._lane_buses[0].get = _lane_feed(0, [0, 1, 2])  # producer 0 is two steps ahead
+    loader._lane_buses[1].get = _lane_feed(1, [0, 1])
+    try:
+        batches = loader._consume_lanes()
+        first, second = next(batches), next(batches)
+        assert list(first.meta.step_idx) == [0, 0] and list(second.meta.step_idx) == [1, 1], (
+            "every batch must hold the next step of every lane, however far ahead one producer is"
+        )
+    finally:
+        loader._procs = []
+        loader.close()
+
+
+def test_lane_mode_stops_when_a_producer_dies():
+    loader = _lane_loader([_AliveProc(), _DeadProc()])
+    loader._lane_buses[0].get = _lane_feed(0, [0])
+    loader._lane_buses[1].get = _lane_feed(1, [])
+    try:
+        with pytest.raises(RuntimeError, match="producer 1 died"):
+            next(iter(loader))
+    finally:
+        loader._procs = []
+        loader.close()
+
+
+def test_lane_mode_stops_when_a_live_producer_goes_silent():
+    loader = _lane_loader([_AliveProc(), _AliveProc()], lane_timeout_s=0.05)
+    loader._lane_buses[0].get = _lane_feed(0, [0])
+    loader._lane_buses[1].get = _lane_feed(1, [])
+    try:
+        with pytest.raises(RuntimeError, match="producer 1 sent nothing"):
+            next(iter(loader))
+    finally:
+        loader._procs = []
+        loader.close()
+
+
 def test_shuffled_mode_stops_when_one_of_several_producers_dies():
     loader = OnlineDataLoader(
         _schema(), batch_size=1, base_settings=None, start=False, get_timeout=0.0

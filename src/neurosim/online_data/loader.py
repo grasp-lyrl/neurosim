@@ -233,6 +233,7 @@ class OnlineDataLoader:
         mp_context: str = "spawn",
         get_timeout: float = 1.0,
         stall_warn_s: float = 60.0,
+        lane_timeout_s: float = 600.0,
         log_dir=None,
         start: bool = True,
     ):
@@ -244,6 +245,7 @@ class OnlineDataLoader:
         self._sample_filter = sample_filter
         self._get_timeout = get_timeout
         self._stall_warn_s = stall_warn_s
+        self._lane_timeout_s = lane_timeout_s
         self._log_dir = Path(log_dir) if log_dir is not None else None
 
         if producers is not None:
@@ -272,9 +274,16 @@ class OnlineDataLoader:
                     "a gap in that lane's step sequence with no reset flag to mark it"
                 )
         self.batcher = BATCHERS[batcher](schema, batch_size)
+        self._lanes = batcher == "lane"
 
         self._ctx = mp.get_context(mp_context)
         self.bus = SampleBus(maxsize=bus_maxsize, ctx=self._ctx)
+        # Lane mode gives each producer its own share of the bound, so a fast producer blocks on its
+        # own queue instead of crowding the slow ones out of a shared one.
+        self._lane_buses = [
+            SampleBus(maxsize=max(1, bus_maxsize // len(self._specs)), ctx=self._ctx)
+            for _ in (self._specs if self._lanes else ())
+        ]
         self._stop = self._ctx.Event()
         self._procs: list = []
 
@@ -395,6 +404,7 @@ class OnlineDataLoader:
             bus_maxsize=int(od.get("bus_maxsize", 256)),
             prefetch=int(od.get("prefetch", 2)),
             batcher=od.get("batcher", "shuffled"),
+            lane_timeout_s=float(od.get("lane_timeout_s", 600.0)),
             ring_caps=od.get("ring_caps"),
             log_dir=log_dir,
             start=start,
@@ -432,7 +442,7 @@ class OnlineDataLoader:
             proc = self._ctx.Process(
                 target=_run_producer_process,
                 args=(
-                    self.bus,
+                    self._lane_buses[worker_id] if self._lanes else self.bus,
                     self._stop,
                     self.schema,
                     spec,
@@ -458,6 +468,9 @@ class OnlineDataLoader:
         Watchdog: if no sample arrives for ``stall_warn_s`` while producers are still
         alive, log a one-time warning.
         """
+        if self._lanes:
+            yield from self._consume_lanes()
+            return
         last_sample_t = time.monotonic()
         stall_warned = False
         while not self._prefetch_stop.is_set():
@@ -491,6 +504,31 @@ class OnlineDataLoader:
             batch = self.batcher.add(sample)
             if batch is not None:
                 yield batch
+
+    def _consume_lanes(self):
+        """One sample from each producer's own queue per batch, in worker order.
+
+        A lane that stops filling stalls every later batch, so a producer that died or has
+        sent nothing for ``lane_timeout_s`` raises instead of letting the run hang.
+        """
+        while not self._prefetch_stop.is_set():
+            for worker_id, bus in enumerate(self._lane_buses):
+                waiting_since = time.monotonic()
+                while True:
+                    try:
+                        sample = bus.get(timeout=self._get_timeout)
+                        break
+                    except queue.Empty:
+                        if self._prefetch_stop.is_set():
+                            return
+                        if not self._procs[worker_id].is_alive():
+                            raise RuntimeError(f"producer {worker_id} died; its lane would stall every batch")
+                        if time.monotonic() - waiting_since > self._lane_timeout_s:
+                            raise RuntimeError(
+                                f"producer {worker_id} sent nothing for {self._lane_timeout_s:.0f} s"
+                            )
+                batch = self.batcher.add(sample)
+            yield batch
 
     def _prefetch_loop(self) -> None:
         """Run :meth:`_consume` off-thread, handing batches over ``self._out``."""
@@ -563,6 +601,8 @@ class OnlineDataLoader:
             logger.info("terminated %d producer process(es)", len(self._procs))
         self._procs = []
         self.bus.close()
+        for bus in self._lane_buses:
+            bus.close()
 
     def __enter__(self):
         return self
