@@ -255,3 +255,12 @@ def predict_full_frame(model, ff_events, event_counts, height, width):
     return F.interpolate(
         pred, (height, width), mode="bilinear", align_corners=True
     ).squeeze(1)
+
+
+def predict_full_frame_recurrent(model, ff_events, event_counts, state, fresh, height, width):
+    """`predict_full_frame` for the recurrent model: whole-frame disparity and the new memory."""
+    field, state = model.remember(ff_events, event_counts, state, fresh)
+    fh, fw = get_resize_shapes(height, width, model.size, 14)
+    field = F.interpolate(field, (fh, fw), mode="bilinear", align_corners=False)
+    pred = model.dav2(field).unsqueeze(1)
+    return F.interpolate(pred, (height, width), mode="bilinear", align_corners=True).squeeze(1), state

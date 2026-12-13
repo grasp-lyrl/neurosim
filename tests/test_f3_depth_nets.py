@@ -18,6 +18,8 @@ from applications.f3_depth_training.nets import (
     get_resize_shapes,
     load_depth_weights,
     load_f3_weights,
+    predict_full_frame,
+    predict_full_frame_recurrent,
     warm_start,
 )
 from applications.f3_depth_training.utils import (
@@ -408,6 +410,19 @@ def test_a_fresh_tick_predicts_what_the_non_recurrent_model_would(recurrent, eve
     assert error < 1e-4, f"a fresh lane is not the non-recurrent model: {error:.2e}"
 
 
+def test_the_whole_frame_path_on_a_fresh_tick_matches_predict_full_frame(recurrent, events):
+    plain = non_recurrent_twin(recurrent)
+    ff_events, counts = events
+    with torch.no_grad():
+        want = predict_full_frame(plain, ff_events, counts, H, W)
+        got, state = predict_full_frame_recurrent(
+            recurrent, ff_events, counts, recurrent.initial_state(2, "cpu"), FRESH, H, W
+        )
+    assert got.shape == (2, H, W) and len(state) == len(recurrent.memory)
+    error = (got - want).abs().max() / want.abs().max()
+    assert error < 1e-4, f"the recurrent whole-frame path drifted: {error:.2e}"
+
+
 def test_the_carried_state_changes_a_later_prediction(recurrent):
     with torch.no_grad():
         empty = recurrent.initial_state(2, device="cpu")
@@ -415,6 +430,24 @@ def test_the_carried_state_changes_a_later_prediction(recurrent):
         fresh_pred = run_tick(recurrent, empty, FRESH)[0]
         carried_pred = run_tick(recurrent, carried, CARRIED)[0]
     assert not torch.allclose(fresh_pred, carried_pred), "the memory changed nothing"
+
+
+def test_the_split_decoded_on_alternate_ticks_matches_the_whole_model(recurrent):
+    """As deployed: the memory written every tick, read and decoded only on every other one."""
+    size = get_resize_shapes(H, W, DAV2_SIZE, 14)
+    whole = split = recurrent.initial_state(1, "cpu")
+    with torch.no_grad():
+        for tick in range(4):
+            ff_events, counts = make_events([150], seed=tick)
+            fresh = torch.tensor([tick == 0])
+            want, whole = predict_full_frame_recurrent(
+                recurrent, ff_events, counts, whole, fresh, H, W
+            )
+            field, split = recurrent.write_memory(ff_events, counts, split, fresh)
+            if tick % 2 == 0:
+                got = recurrent.decode(recurrent.read_memory(field, split), size)
+                assert torch.equal(got, want), f"tick {tick}: the split's frame differs"
+    assert all(map(torch.equal, split, whole)), "skipped decodes changed the memory"
 
 
 def unroll(model, ticks, checkpointed):
