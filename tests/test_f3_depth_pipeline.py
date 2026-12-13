@@ -279,7 +279,7 @@ def test_the_simulator_is_the_default_source():
 
 
 def test_an_unknown_validation_source_fails_at_startup():
-    with pytest.raises(ValueError, match="not 'simulator' or 'm3ed'"):
+    with pytest.raises(ValueError, match="not 'simulator', 'm3ed' or 'twin'"):
         validator_for({"source": "nonsense"})
 
 

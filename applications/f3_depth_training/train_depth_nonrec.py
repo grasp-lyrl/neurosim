@@ -20,6 +20,7 @@ from tqdm import tqdm
 from .data import (
     build_m3ed_loader,
     build_online_loader,
+    build_twin_loader,
     evaluate_m3ed,
     process_batch,
     usable_sample_filter,
@@ -185,6 +186,24 @@ def make_source(source, args, logger, model, mode, dataloader, data_cfg, frame):
             log_dict(logger, results)
             return results
 
+    elif source == "twin":
+        twin_cfg = data_cfg.get("twin", {})
+        states = list(twin_cfg.get("states", ["live"]))
+        loaders = {s: build_twin_loader({**twin_cfg, "states": [s]}, *frame) for s in states}
+        assert all(loaders.values()), "validation.source has twin but data.twin has no flights"
+
+        def run(epoch):
+            per_state = {
+                s: evaluate_m3ed(model, loader, predict_full_frame, args.device, mode)
+                for s, loader in loaders.items()
+            }
+            results = {k: sum(r[k] for r in per_state.values()) / len(per_state) for k in next(iter(per_state.values()))}
+            for s, r in per_state.items():
+                logger.info("Validation (twin, %s): Epoch: %d", s, epoch)
+                log_dict(logger, r)
+                results |= {f"twin_{s}/{k}": v for k, v in r.items()}
+            return results
+
     elif source == "simulator":
 
         def run(epoch):
@@ -200,7 +219,7 @@ def make_source(source, args, logger, model, mode, dataloader, data_cfg, frame):
             )
 
     else:
-        raise ValueError(f"validation.source has {source!r}, not 'simulator' or 'm3ed'")
+        raise ValueError(f"validation.source has {source!r}, not 'simulator', 'm3ed' or 'twin'")
 
     return run
 
